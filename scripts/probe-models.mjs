@@ -64,7 +64,14 @@ if (flag("--help") || argv.length === 0) {
   process.exit(argv.length === 0 ? 1 : 0);
 }
 
-const agentDir = opt("--agent-dir", join(homedir(), ".pi", "agent"));
+// Same precedence as the extension and the daemon (`src/home.ts`): an explicit flag, then the
+// agent home Gentle Shell sets, then Pi's own, then the stock default. Hardcoding `~/.pi` made
+// this tool look for the credential in a directory that is not the one the session runs with,
+// which is exactly the cross-home dependency it should not have.
+const agentDir = opt(
+  "--agent-dir",
+  process.env.GENTLE_PI_AGENT_HOME || process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"),
+);
 const asJson = flag("--json");
 
 // ---------------------------------------------------------------- credential

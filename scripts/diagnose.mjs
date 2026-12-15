@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 const asMd = process.argv.includes("--md");
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+const agentDir = process.env.GENTLE_PI_AGENT_HOME || process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const extDir = join(agentDir, "extensions");
 
 const out = [];
