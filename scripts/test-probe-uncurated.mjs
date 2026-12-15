@@ -51,6 +51,16 @@ globalThis.fetch = async (url, init = {}) => {
   const method = (init.method ?? "GET").toUpperCase();
   const body = init.body ? JSON.parse(String(init.body)) : {};
   paid.push({ method, url: String(url), model: body.model, effort: body.reasoning_effort });
+  if (method === "GET" && String(url).endsWith("/models")) {
+    const data = [NEW_ID, OTHER_ID].map((id) => ({
+      id,
+      object: "model",
+      enabled: true,
+      architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+      metadata: { context_limit: 1_048_000, context_budget: 232_000, output_budget: 232_000 },
+    }));
+    return { ok: true, status: 200, async json() { return { data }; }, async text() { return JSON.stringify({ data }); } };
+  }
   if (method !== "POST" || !String(url).endsWith("/chat/completions")) {
     return { ok: false, status: 404, async json() { return {}; }, async text() { return "{}"; } };
   }
@@ -69,6 +79,9 @@ globalThis.fetch = async (url, init = {}) => {
 const { runReprobeAudit } = await load("opendesign-live.ts");
 
 const NEW_ID = "deepseek-v4.1-flash-1214";
+// Curated by this fork, so the applied-measurement section needs an id the table
+// still does not describe — otherwise the curated branch wins and proves nothing.
+const OTHER_ID = "mystery-model-1";
 const listing = (id) => ({
   id,
   inputModalities: ["text", "image"],
@@ -84,7 +97,7 @@ const audit = (agentDir, options) =>
     key: "sk-test",
     signal: new AbortController().signal,
     curated: [],
-    live: [listing(NEW_ID)],
+    live: [listing(NEW_ID), listing(OTHER_ID)],
     ...options,
   });
 
@@ -173,6 +186,65 @@ console.log("\nthe fork pins the model it measured");
     check(`level ${level} is offered, because it was accepted`, map[level] === level, String(map[level]));
   }
   check("and thinking can be turned off", map.off === "none", String(map.off));
+}
+
+// ---------------------------------------------------------------------------
+// 6. A measurement is durable, and the refresh applies it.
+//
+//    Reporting alone left the operator holding a number and a catalog that
+//    ignored it. The probe is an explicit, paid act, so what it learned has to
+//    outlive the session that paid for it.
+// ---------------------------------------------------------------------------
+console.log("\na measurement is applied by the next refresh");
+{
+  const agentDir = mkdtempSync(join(tmpdir(), "opendesign-probe-"));
+  paid.length = 0;
+  await audit(agentDir, { probeIds: [OTHER_ID] });
+
+  let ledger = {};
+  try { ledger = JSON.parse(readFileSync(join(agentDir, "opendesign-measured.json"), "utf8")); } catch { /* absent is the failure, not a crash */ }
+  check("the probe records what it measured", ledger?.models?.[OTHER_ID]?.thinkingLevelMap?.high === "high", JSON.stringify(ledger?.models?.[OTHER_ID] ?? null));
+
+  const { makeRefreshModels } = await load("opendesign-live.ts");
+  let published = null;
+  const refresh = makeRefreshModels({ agentDir, baseUrlOverride: "https://example.test/v1" });
+  await refresh({
+    allowNetwork: true,
+    credential: { type: "api_key", key: "sk-test" },
+    stored: undefined,
+    signal: new AbortController().signal,
+    async publish(p) { published = p.persist ?? null; return true; },
+  });
+
+  const applied = published?.models?.find((m) => m.id === OTHER_ID);
+  check("the refresh publishes the measured map", applied?.thinkingLevelMap?.high === "high", JSON.stringify(applied?.thinkingLevelMap ?? null));
+  check("and says the map was measured, not declared", applied?.provenance?.thinkingLevelMap === "measured", String(applied?.provenance?.thinkingLevelMap));
+
+  const curatedStill = published?.models?.find((m) => m.id === NEW_ID);
+  check("a curated id keeps its own values", curatedStill?.provenance?.thinkingLevelMap === "curated", String(curatedStill?.provenance?.thinkingLevelMap));
+
+  // Offline must behave the same: the measurement is on disk, the network is not involved.
+  let offline = null;
+  const refreshOffline = makeRefreshModels({ agentDir });
+  await refreshOffline({
+    allowNetwork: false,
+    // The store as it looked BEFORE the measurement: a vanilla map for the very id
+    // that has since been measured. Otherwise nothing differs and phase 1 rightly
+    // writes nothing, which would test the wrong thing.
+    stored: {
+      models: (published?.models ?? []).map((m) =>
+        m.id === OTHER_ID
+          ? { ...m, thinkingLevelMap: { off: null, minimal: null, low: null, medium: "medium", high: null, xhigh: null, max: null } }
+          : m,
+      ),
+      checkedAt: 1,
+    },
+    signal: new AbortController().signal,
+    async publish(p) { offline = p.persist ?? null; return true; },
+  });
+  const offlineApplied = offline?.models?.find((m) => m.id === OTHER_ID);
+  check("and it survives an offline refresh", offlineApplied?.thinkingLevelMap?.high === "high", JSON.stringify(offlineApplied?.thinkingLevelMap ?? null));
+  rmSync(agentDir, { recursive: true, force: true });
 }
 
 console.log(`\n${passed} passed, ${failed.length} failed`);

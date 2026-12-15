@@ -779,6 +779,10 @@ export async function runReprobeAudit(options: {
     });
   }
 
+  // Remembered before the report is built: the next refresh applies it, and an
+  // operator who paid for a measurement should not have to repeat the payment.
+  recordMeasured(options.agentDir, uncuratedMeasured);
+
   const report: ReprobeReport = {
     generatedAt: new Date().toISOString(),
     baseUrl: options.baseUrl,
@@ -813,6 +817,85 @@ export interface RetiredLedger {
   updatedAt: number;
   /** id -> epoch ms of the live check that first stopped serving it. */
   retired: Record<string, number>;
+}
+
+const MEASURED_FILE = "opendesign-measured.json";
+
+/**
+ * What a named probe accepted, kept across sessions.
+ *
+ * The probe is an explicit, paid act. Until this file existed its result lived in
+ * a report and died with the process, so the catalog went on publishing the
+ * vanilla default for a model somebody had already measured — the operator paid
+ * for a fact and the store ignored it.
+ */
+export interface MeasuredLedger {
+  updatedAt: number;
+  /** id -> what the probe accepted, and when. Only ids measured by name appear. */
+  models: Record<string, { measuredAt: number; thinkingLevelMap: ThinkingLevelMap }>;
+}
+
+function readMeasuredLedger(agentDir: string): MeasuredLedger {
+  try {
+    const parsed = JSON.parse(readFileSync(join(agentDir, MEASURED_FILE), "utf8")) as MeasuredLedger;
+    if (parsed && typeof parsed === "object" && parsed.models && typeof parsed.models === "object") {
+      return parsed;
+    }
+  } catch {
+    // Missing or corrupt: nothing has been measured, so nothing is applied.
+  }
+  return { updatedAt: 0, models: {} };
+}
+
+function writeMeasuredLedger(agentDir: string, ledger: MeasuredLedger): void {
+  try {
+    writeFileSync(join(agentDir, MEASURED_FILE), `${JSON.stringify(ledger, null, 2)}\n`);
+  } catch {
+    // A measurement that cannot be remembered is not a reason to fail a refresh.
+  }
+}
+
+function recordMeasured(agentDir: string, measurements: readonly UncuratedMeasurement[]): void {
+  if (!measurements.length) return;
+  const ledger = readMeasuredLedger(agentDir);
+  const now = Date.now();
+  for (const m of measurements) {
+    ledger.models[m.id] = { measuredAt: now, thinkingLevelMap: m.thinkingLevelMap };
+  }
+  ledger.updatedAt = now;
+  writeMeasuredLedger(agentDir, ledger);
+}
+
+/**
+ * Apply measured maps LAST, and deliberately.
+ *
+ * Donors run over everything and win, which is right for DECLARED values: a model
+ * card is evidence about a family. A measurement is evidence about THIS id, so it
+ * must not lose to a catalog that never probed it.
+ *
+ * Curated still wins over both. An edit is somebody's decision and it outranks a
+ * probe that may be months old; when the two disagree, `scripts/probe-models.mjs`
+ * is what shows the drift, and a human changes the table.
+ *
+ * Only `thinkingLevelMap` is applied. It is the field the vanilla default gets
+ * wrong, and the only resolved field with a provenance slot on the model.
+ */
+function applyMeasured(
+  models: LiveModelConfig[],
+  ledger: MeasuredLedger,
+  curatedById: ReadonlyMap<string, LiveModelConfig>,
+): LiveModelConfig[] {
+  if (!Object.keys(ledger.models).length) return models;
+  return models.map((m) => {
+    if (curatedById.has(m.id)) return m;
+    const measured = ledger.models[m.id];
+    if (!measured || !measured.thinkingLevelMap) return m;
+    return {
+      ...m,
+      thinkingLevelMap: structuredClone(measured.thinkingLevelMap),
+      provenance: { ...m.provenance, thinkingLevelMap: "measured" as ValueOrigin },
+    };
+  });
 }
 
 function readRetiredLedger(agentDir: string): RetiredLedger {
@@ -984,7 +1067,11 @@ export function makeRefreshModels(options: RefreshModelsOptions) {
         const storedEntry = liveStored.find((m) => m.id === id);
         return normalize(curatedById.get(id) ?? (storedEntry as LiveModelConfig), cfg?.compat);
       });
-      const mergedDonated = overlayBundled(merged, bundled);
+      const mergedDonated = applyMeasured(
+        overlayBundled(merged, bundled),
+        readMeasuredLedger(options.agentDir),
+        curatedById,
+      );
       if (ctx.signal.aborted) return mergedDonated;
       if (!sameModels(mergedDonated, storedModels)) {
         const ok = await ctx.publish({
@@ -1040,7 +1127,11 @@ export function makeRefreshModels(options: RefreshModelsOptions) {
     // el endpoint presupuesta para un modelo que nadie midio.
     const ceilings = new Map<string, number>();
     for (const listing of live) if (listing.outputBudget !== undefined) ceilings.set(listing.id, listing.outputBudget);
-    const donated = clampToGatewayBudget(overlayBundled(out, bundled), ceilings, freeIds);
+    const donated = applyMeasured(
+      clampToGatewayBudget(overlayBundled(out, bundled), ceilings, freeIds),
+      readMeasuredLedger(options.agentDir),
+      curatedById,
+    );
 
     // Se publica ANTES de cualquier trabajo lento, y no hay trabajo lento. Un
     // refresh abortado despues de este punto deja el catalogo persistido, que
